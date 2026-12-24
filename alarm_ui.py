@@ -13,20 +13,35 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QObject,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    QVariantAnimation,
+    Signal,
+)
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
     QFontMetrics,
+    QGuiApplication,
     QIcon,
     QImage,
+    QKeySequence,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -48,6 +63,7 @@ from PySide6.QtWidgets import (
 )
 
 from alarm_core import (
+    APP_VERSION,
     DAY_SHORT_NAMES,
     REPEAT_RULE_LABELS,
     AlarmItem,
@@ -56,14 +72,14 @@ from alarm_core import (
     format_clock_remaining,
     format_dial_countdown,
     format_duration_cn,
+    next_fixed_occurrence,
     synthesize_chime_wav_bytes,
 )
 
 # ---------------------------------------------------------------------------
 # Strict monochrome comic palette & app display name
 # ---------------------------------------------------------------------------
-DISPLAY_APP_NAME = "黑白漫画风闹钟 v1.3.0"
-APP_VERSION = "v1.3.0"
+DISPLAY_APP_NAME = f"黑白漫画风闹钟 {APP_VERSION}"
 
 COL_WHITE = "#FFFFFF"
 COL_INK = "#111111"
@@ -2225,6 +2241,13 @@ class AlarmToast(QWidget):
 
     closed_signal = Signal(str)
 
+    # Subtle manga vibration flicks + pop-in bounce. Keeps the top margin transparent so the
+    # opaque white inner panel and its text stay crisp and untouched by parent-layer transforms.
+    SFX_PAD_TOP = 24
+    POP_PAD_BOTTOM = 5  # absorbs the ~3px OutBack overshoot so the tail never clips
+    POP_DURATION_MS = 420
+    POP_DROP_PX = 16  # integer px; must stay <= SFX_PAD_TOP
+
     def __init__(
         self,
         alarm_id: str,
@@ -2240,6 +2263,8 @@ class AlarmToast(QWidget):
         self._on_ack = on_ack
         self._acted = False
         self._anim_phase = 0
+        self._content_dy = 0
+        self._pop_started = False
         # Keep parameter in signature for caller compatibility; intentionally not rendered.
         self._unused_icon_pixmap = icon_pixmap
         self._assets_dir = Path(__file__).resolve().parent / "assets"
@@ -2260,13 +2285,15 @@ class AlarmToast(QWidget):
             logical_h = max(168, int(round(logical_w * self._bubble_image.height() / self._bubble_image.width())))
         else:
             logical_h = 200
-        self.setFixedSize(logical_w, logical_h)
+        self._bubble_w = logical_w
+        self._bubble_h = logical_h
+        self.setFixedSize(logical_w, logical_h + self.SFX_PAD_TOP + self.POP_PAD_BOTTOM)
 
         # Exact safe inner oval rect excluding black outline & bottom-right tail:
         # Use rounded border-radius on the solid #FFFFFF backing so its corners never nick
         # the curved black ink outline while keeping Qt text rendering on opaque white.
         safe_x = int(round(logical_w * 0.115))
-        safe_y = int(round(logical_h * 0.115))
+        safe_y = int(round(logical_h * 0.115)) + self.SFX_PAD_TOP
         safe_w = int(round(logical_w * 0.77))
         safe_h = int(round(logical_h * 0.545))
 
@@ -2274,7 +2301,9 @@ class AlarmToast(QWidget):
         # crisp non-blurry text on solid white instead of alpha-blended transparency.
         self._inner_panel = QWidget(self)
         self._inner_panel.setObjectName("toastInnerPanel")
-        self._inner_panel.setGeometry(safe_x, safe_y, safe_w, safe_h)
+        self._inner_panel.setGeometry(int(safe_x), int(safe_y), int(safe_w), int(safe_h))
+        self._inner_base_x = int(safe_x)
+        self._inner_base_y = int(safe_y)
         corner_r = max(24, int(round(safe_h * 0.44)))
         self._inner_panel.setStyleSheet(
             f"QWidget#toastInnerPanel {{ background-color: {COL_WHITE}; border: none; border-radius: {corner_r}px; }}"
@@ -2328,6 +2357,17 @@ class AlarmToast(QWidget):
 
         self._refresh_bubble_pixmap()
 
+        self._pop_anim = QVariantAnimation(self)
+        self._pop_anim.setStartValue(0.0)
+        self._pop_anim.setEndValue(1.0)
+        self._pop_anim.setDuration(self.POP_DURATION_MS)
+        pop_curve = QEasingCurve(QEasingCurve.Type.OutBack)
+        pop_curve.setOvershoot(2.6)
+        self._pop_anim.setEasingCurve(pop_curve)
+        self._pop_anim.valueChanged.connect(self._on_pop_value)
+        self._pop_anim.finished.connect(self._on_pop_finished)
+        self._on_pop_value(0.0)  # pre-position content at the top of the drop
+
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(450)
         self._anim_timer.timeout.connect(self._on_anim_tick)
@@ -2360,8 +2400,8 @@ class AlarmToast(QWidget):
         dpr = max(1.0, float(self.devicePixelRatioF()))
         self._bubble_pixmap = scaled_hidpi_pixmap(
             self._bubble_image,
-            float(self.width()),
-            float(self.height()),
+            float(self._bubble_w),
+            float(self._bubble_h),
             dpr,
             Qt.AspectRatioMode.KeepAspectRatio,
         )
@@ -2370,10 +2410,39 @@ class AlarmToast(QWidget):
         super().showEvent(event)
         self._refresh_bubble_pixmap()
         self.move(int(round(self.x())), int(round(self.y())))
+        if not self._pop_started:
+            self._pop_started = True
+            self._pop_anim.start()
 
     def _on_anim_tick(self) -> None:
         self._anim_phase = (self._anim_phase + 1) % 2
         self.update()
+
+    def _on_pop_value(self, value) -> None:
+        v = float(value)
+        new_dy = int(round((v - 1.0) * self.POP_DROP_PX))  # -16 -> ~+3 overshoot -> 0
+        if new_dy == self._content_dy and self._pop_started:
+            return
+        self._content_dy = new_dy
+        self._inner_panel.move(int(self._inner_base_x), int(self._inner_base_y + self._content_dy))
+        self.update()
+
+    def _on_pop_finished(self) -> None:
+        self._content_dy = 0
+        self._inner_panel.move(int(self._inner_base_x), int(self._inner_base_y))
+        self.update()
+
+    def _paint_vibration_flicks(self, p: QPainter) -> None:
+        """Restrained bell-style vibration flicks near the bubble's top-right shoulder."""
+        ink = QColor(COL_INK)
+        flick = ComicClockDialWidget._draw_tapered_flick
+        ext = 2.0 if self._anim_phase == 0 else 0.0
+
+        ax = int(self._bubble_w - 62)
+        ay = int(self.SFX_PAD_TOP + 5 + self._content_dy)
+        flick(p, QPointF(ax, ay - 2), QPointF(ax + 2.5, ay - 7), QPointF(ax + 4, ay - 11 - ext), 1.6, ink)
+        flick(p, QPointF(ax + 7, ay), QPointF(ax + 12, ay - 4), QPointF(ax + 16 + ext, ay - 7 - ext * 0.5), 1.8, ink)
+        flick(p, QPointF(ax + 11, ay + 4), QPointF(ax + 16, ay + 2.5), QPointF(ax + 21 + ext, ay + 1), 1.5, ink)
 
     def _on_ack_clicked(self) -> None:
         if self._acted:
@@ -2381,6 +2450,7 @@ class AlarmToast(QWidget):
         self._acted = True
         self.ack_btn.setEnabled(False)
         self._anim_timer.stop()
+        self._pop_anim.stop()
         try:
             self._on_ack(self.alarm_id)
         finally:
@@ -2389,6 +2459,7 @@ class AlarmToast(QWidget):
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._anim_timer.isActive():
             self._anim_timer.stop()
+        self._pop_anim.stop()
         self.closed_signal.emit(self.alarm_id)
         super().closeEvent(event)
 
@@ -2397,21 +2468,24 @@ class AlarmToast(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        top = int(self.SFX_PAD_TOP + self._content_dy)
         if not self._bubble_pixmap.isNull():
             dpr = max(1.0, self._bubble_pixmap.devicePixelRatio())
             lw = self._bubble_pixmap.width() / dpr
             lh = self._bubble_pixmap.height() / dpr
-            x = round((self.width() - lw) * 0.5)
-            y = round((self.height() - lh) * 0.5)
-            p.drawPixmap(QPointF(x, y), self._bubble_pixmap)
+            x = int(round((self._bubble_w - lw) * 0.5))
+            y = int(top + round((self._bubble_h - lh) * 0.5))
+            p.drawPixmap(x, y, self._bubble_pixmap)
         else:
-            w = float(self.width())
-            h = float(self.height())
+            w = float(self._bubble_w)
+            h = float(self._bubble_h)
             bw = 2.0
             half = bw * 0.5
             p.setBrush(QColor(COL_WHITE))
             p.setPen(QPen(QColor(COL_INK), bw))
-            p.drawRoundedRect(QRectF(half, half, w - bw, h - 24.0), 42.0, 42.0)
+            p.drawRoundedRect(QRectF(half, top + half, w - bw, h - 24.0), 42.0, 42.0)
+        # Subtle vibration flicks drawn in the outer transparent margin above the bubble
+        self._paint_vibration_flicks(p)
         p.end()
 
 
@@ -2487,6 +2561,11 @@ class AlarmAudioPlayer(QObject):
     @property
     def used_fallback(self) -> bool:
         return self._used_fallback
+
+    @property
+    def is_alarm_ringing(self) -> bool:
+        """True only while a formal (looping) alarm ring is active; preview playback returns False."""
+        return self._playing and self._loop
 
     def _effective_volume_float(self) -> float:
         if self._active_muted:
@@ -2915,15 +2994,20 @@ class AlarmRowCard(ComicCard):
         mono: float,
         callbacks: dict[str, Callable[[str], None]],
         on_check_changed: Callable[[str, bool], None],
+        editing: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         is_done = item.status == "completed"
         is_waiting = item.status == "waiting_ack"
+        self._editing = bool(editing)
+        bw = 2.6 if self._editing else (2.0 if is_waiting else 1.0)
+        bcol = COL_INK if (self._editing or is_waiting) else (COL_DONE_BORDER if is_done else COL_INK)
         super().__init__(
             parent=parent,
-            border_width=2.0 if is_waiting else 1.0,
-            bg_color=COL_DONE_BG if is_done else COL_WHITE,
-            border_color=COL_INK if is_waiting else (COL_DONE_BORDER if is_done else COL_INK),
+            border_width=bw,
+            bg_color=COL_DONE_BG if (is_done and not self._editing) else COL_WHITE,
+            border_color=bcol,
+            halftone_bottom=self._editing,
         )
         self.alarm_id = item.id
         self._callbacks = callbacks
@@ -3066,7 +3150,7 @@ class AlarmRowCard(ComicCard):
 # Main window: Pure horizontal B&W comic panel layout (5 panels total)
 # ---------------------------------------------------------------------------
 class AlarmMainWindow(QMainWindow):
-    """Main desktop panel for 黑白漫画风闹钟 v1.3.0 (horizontal 5-panel B&W comic grid)."""
+    """Main desktop panel for 黑白漫画风闹钟 v1.3.1 (horizontal 5-panel B&W comic grid)."""
 
     state_changed = Signal()
     autostart_toggled = Signal(bool)
@@ -3075,6 +3159,7 @@ class AlarmMainWindow(QMainWindow):
     preview_requested = Signal(bool)
     ringtone_selected = Signal(str)
     ringtone_reset_requested = Signal()
+    hidden_to_tray = Signal()
 
     def __init__(
         self,
@@ -3096,6 +3181,7 @@ class AlarmMainWindow(QMainWindow):
         self._row_widgets: dict[str, AlarmRowCard] = {}
         self._allow_close = False
         self._updating_controls = False
+        self._prefs_ready = False
         self._assets_dir = Path(assets_dir) if assets_dir is not None else (Path(__file__).resolve().parent / "assets")
         self._ico_path = self._assets_dir / "alarm_icon.ico"
         self._win32_hicons: list[int] = []
@@ -3104,13 +3190,60 @@ class AlarmMainWindow(QMainWindow):
 
         self.setWindowTitle(DISPLAY_APP_NAME)
         self.setWindowIcon(app_icon)
-        self.resize(920, 600)
         self.setMinimumSize(860, 560)
+        self._restore_window_geometry()
         self._apply_stylesheet()
         self._build_ui(autostart_enabled)
+        self._restore_form_prefs()
         self.refresh_list()
         self.refresh_dial()
         self.sync_audio_controls()
+        self._prefs_ready = True
+
+    def _restore_window_geometry(self) -> None:
+        cfg = self.store.config
+        w = max(860, int(cfg.window_w))
+        h = max(560, int(cfg.window_h))
+        self.resize(w, h)
+        if cfg.window_x is None or cfg.window_y is None:
+            return
+        cand = QRect(int(cfg.window_x), int(cfg.window_y), w, h)
+        screens = QGuiApplication.screens()
+        visible = any(
+            (inter := cand.intersected(s.availableGeometry())).width() >= 120 and inter.height() >= 80
+            for s in screens
+        )
+        if visible:
+            self.move(int(cfg.window_x), int(cfg.window_y))
+        else:
+            primary = QGuiApplication.primaryScreen()
+            if primary is not None:
+                avail = primary.availableGeometry()
+                self.move(avail.x() + max(0, (avail.width() - w) // 2), avail.y() + max(0, (avail.height() - h) // 2))
+
+    def _restore_form_prefs(self) -> None:
+        cfg = self.store.config
+        self._updating_controls = True
+        try:
+            self._apply_preset(max(1, int(cfg.last_countdown_sec)))
+            self.cd_loop_chk.setChecked(bool(cfg.last_interval_checked))
+            self._switch_mode(int(cfg.last_mode))
+        finally:
+            self._updating_controls = False
+
+    def _sync_window_geometry_to_config(self) -> bool:
+        if self.isMinimized() or self.isMaximized():
+            return False
+        geo = self.geometry()
+        cfg = self.store.config
+        nx, ny, nw, nh = int(geo.x()), int(geo.y()), max(860, int(geo.width())), max(560, int(geo.height()))
+        if (cfg.window_x, cfg.window_y, cfg.window_w, cfg.window_h) == (nx, ny, nw, nh):
+            return False
+        cfg.window_x = nx
+        cfg.window_y = ny
+        cfg.window_w = nw
+        cfg.window_h = nh
+        return True
 
     def _apply_stylesheet(self) -> None:
         self.setStyleSheet(
@@ -3343,6 +3476,27 @@ class AlarmMainWindow(QMainWindow):
         self.form_stack.addWidget(self._build_fixed_page())
         ic_layout.addWidget(self.form_stack, 1)
 
+        self.form_feedback_lbl = QLabel("", self.input_panel)
+        self.form_feedback_lbl.setWordWrap(False)
+        self.form_feedback_lbl.setFixedHeight(16)
+        self.form_feedback_lbl.setStyleSheet(
+            f"color:{COL_SUBTEXT}; font-family:'{FONT_FAMILY}'; font-size:10px; font-weight:bold; padding-left:4px;"
+        )
+        self.form_feedback_lbl.setVisible(False)
+        ic_layout.addWidget(self.form_feedback_lbl, 0)
+
+        self._feedback_timer = QTimer(self)
+        self._feedback_timer.setSingleShot(True)
+        self._feedback_timer.setInterval(4500)
+        self._feedback_timer.timeout.connect(self._clear_form_feedback)
+
+        self._shake_anim = QVariantAnimation(self)
+        self._shake_anim.setDuration(260)
+        self._shake_anim.setStartValue(0.0)
+        self._shake_anim.setEndValue(1.0)
+        self._shake_anim.valueChanged.connect(self._on_shake_value)
+        self._shake_anim.finished.connect(self._on_shake_finished)
+
         right_col.addWidget(self.input_panel, 1)
 
         # Panel 4 (merged): Ringtone Settings + horizontal ink divider + Auto-start
@@ -3502,14 +3656,17 @@ class AlarmMainWindow(QMainWindow):
     def _update_mode_links(self, index: int) -> None:
         for idx, btn in ((0, self.link_cd_btn), (1, self.link_fx_btn)):
             active = idx == index
+            locked = self._editing_id is not None
             f = QFont(FONT_FAMILY, 9)
             f.setBold(active)
             f.setUnderline(active)
             btn.setFont(f)
+            btn.setEnabled(not locked)
+            btn.setCursor(Qt.CursorShape.ArrowCursor if locked else Qt.CursorShape.PointingHandCursor)
+            col = COL_INK if active else ("#B4B4B4" if locked else COL_MUTED_TEXT)
             btn.setStyleSheet(
-                f"QPushButton {{ background:transparent; border:none; padding:1px 4px; "
-                f"color:{COL_INK if active else COL_MUTED_TEXT}; }}"
-                f"QPushButton:hover {{ color:{COL_INK}; }}"
+                f"QPushButton {{ background:transparent; border:none; padding:1px 4px; color:{col}; }}"
+                f"QPushButton:hover {{ color:{COL_INK if not locked else col}; }}"
             )
 
     def _build_countdown_page(self) -> QWidget:
@@ -3518,15 +3675,17 @@ class AlarmMainWindow(QMainWindow):
         layout.setContentsMargins(4, 0, 0, 1)
         layout.setSpacing(7)
 
-        time_row = QHBoxLayout()
-        time_row.setSpacing(8)
-        self.cd_hour = NumberStepper(0, 99, 1, "时", page)
-        self.cd_min = NumberStepper(0, 59, 0, "分", page)
-        self.cd_sec = NumberStepper(0, 59, 0, "秒", page)
-        time_row.addWidget(self.cd_hour, 1)
-        time_row.addWidget(self.cd_min, 1)
-        time_row.addWidget(self.cd_sec, 1)
-        layout.addLayout(time_row)
+        self.cd_time_row_widget = QWidget(page)
+        self.cd_time_row_layout = QHBoxLayout(self.cd_time_row_widget)
+        self.cd_time_row_layout.setContentsMargins(0, 0, 0, 0)
+        self.cd_time_row_layout.setSpacing(8)
+        self.cd_hour = NumberStepper(0, 99, 1, "时", self.cd_time_row_widget)
+        self.cd_min = NumberStepper(0, 59, 0, "分", self.cd_time_row_widget)
+        self.cd_sec = NumberStepper(0, 59, 0, "秒", self.cd_time_row_widget)
+        self.cd_time_row_layout.addWidget(self.cd_hour, 1)
+        self.cd_time_row_layout.addWidget(self.cd_min, 1)
+        self.cd_time_row_layout.addWidget(self.cd_sec, 1)
+        layout.addWidget(self.cd_time_row_widget)
 
         preset_row = QHBoxLayout()
         preset_row.setSpacing(7)
@@ -3541,6 +3700,10 @@ class AlarmMainWindow(QMainWindow):
         self.cd_note.setObjectName("noteEdit")
         self.cd_note.setFixedHeight(32)
         self.cd_note.setPlaceholderText("备注（留空默认：\u65f6\u95f4\u5230\u4e86(\u0e51\u2022\u0300\u3142\u2022\u0301)\u0648\u2727）")
+        self.cd_note.returnPressed.connect(self._on_submit_countdown)
+        self._cd_esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self.cd_note)
+        self._cd_esc_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._cd_esc_shortcut.activated.connect(self._on_note_escape)
         layout.addWidget(self.cd_note)
 
         self.cd_hour.valueChanged.connect(self._update_cd_placeholder)
@@ -3549,6 +3712,7 @@ class AlarmMainWindow(QMainWindow):
 
         self.cd_loop_chk = InsCheckBox("手动循环 · 点击「知道了」", page)
         self.cd_loop_chk.setToolTip("点击「知道了」后开始新一轮倒数")
+        self.cd_loop_chk.toggled.connect(self._on_cd_loop_toggled)
         layout.addWidget(self.cd_loop_chk)
 
         layout.addStretch(1)
@@ -3591,6 +3755,10 @@ class AlarmMainWindow(QMainWindow):
         self.fx_note.setObjectName("noteEdit")
         self.fx_note.setFixedHeight(32)
         self.fx_note.setPlaceholderText("备注（留空默认：\u65f6\u95f4\u5230\u4e86(\u0e51\u2022\u0300\u3142\u2022\u0301)\u0648\u2727）")
+        self.fx_note.returnPressed.connect(self._on_submit_fixed)
+        self._fx_esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self.fx_note)
+        self._fx_esc_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._fx_esc_shortcut.activated.connect(self._on_note_escape)
         layout.addWidget(self.fx_note)
 
         rep_row = QHBoxLayout()
@@ -3638,10 +3806,75 @@ class AlarmMainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Slots & actions
     # ------------------------------------------------------------------
-    def _switch_mode(self, index: int) -> None:
+    def _show_form_feedback(self, message: str, duration_ms: int = 4500) -> None:
+        text = (message or "").strip()
+        if not text:
+            self._clear_form_feedback()
+            return
+        self.form_feedback_lbl.setText(text)
+        self.form_feedback_lbl.setVisible(True)
+        self._feedback_timer.start(int(max(800, duration_ms)))
+
+    def _clear_form_feedback(self) -> None:
+        if self._feedback_timer.isActive():
+            self._feedback_timer.stop()
+        self.form_feedback_lbl.clear()
+        self.form_feedback_lbl.setVisible(False)
+
+    def _trigger_stepper_shake(self) -> None:
+        if self._shake_anim.state() == QVariantAnimation.State.Running:
+            self._shake_anim.stop()
+        self._shake_anim.start()
+
+    def _on_shake_value(self, value) -> None:
+        t = float(value)
+        amp = 6.0 * (1.0 - t)
+        dx = int(round(math.sin(t * math.pi * 6.0) * amp))
+        self.cd_time_row_layout.setContentsMargins(max(0, dx), 0, max(0, -dx), 0)
+
+    def _on_shake_finished(self) -> None:
+        self.cd_time_row_layout.setContentsMargins(0, 0, 0, 0)
+
+    def _format_fixed_feedback(self, item: AlarmItem) -> str:
+        now = self.store.now_fn()
+        occ = next_fixed_occurrence(item, now)
+        if occ is None:
+            return "已保存定点闹钟"
+        diff_sec = max(0.0, (occ - now).total_seconds())
+        day_delta = (occ.date() - now.date()).days
+        if day_delta == 0:
+            day_str = "今天"
+        elif day_delta == 1:
+            day_str = "明天"
+        else:
+            day_str = f"{occ.month}月{occ.day}日"
+        hhmm = occ.strftime("%H:%M")
+        return f"将于{day_str} {hhmm} 响 · 还有 {format_duration_cn(diff_sec)}"
+
+    def _on_note_escape(self) -> None:
+        if self._editing_id is not None:
+            self._cancel_edit()
+
+    def _switch_mode(self, index: int, force: bool = False) -> None:
+        if self._editing_id is not None and not force:
+            return
         index = 0 if index <= 0 else 1
         self.form_stack.setCurrentIndex(index)
         self._update_mode_links(index)
+        if not force:
+            self._clear_form_feedback()
+        if self._prefs_ready and not self._updating_controls and self._editing_id is None:
+            if self.store.config.last_mode != index:
+                self.store.config.last_mode = index
+                self.config_changed.emit()
+
+    def _on_cd_loop_toggled(self, checked: bool) -> None:
+        if not self._prefs_ready or self._updating_controls or self._editing_id is not None:
+            return
+        checked = bool(checked)
+        if self.store.config.last_interval_checked != checked:
+            self.store.config.last_interval_checked = checked
+            self.config_changed.emit()
 
     def _apply_preset(self, secs: int) -> None:
         hours, rem = divmod(secs, 3600)
@@ -3654,6 +3887,12 @@ class AlarmMainWindow(QMainWindow):
         total = self.cd_hour.value() * 3600 + self.cd_min.value() * 60 + self.cd_sec.value()
         if total > 0:
             self.cd_note.setPlaceholderText("备注（留空默认：\u65f6\u95f4\u5230\u4e86(\u0e51\u2022\u0300\u3142\u2022\u0301)\u0648\u2727）")
+            if self.form_feedback_lbl.isVisible() and "时长不能为 0" in self.form_feedback_lbl.text():
+                self._clear_form_feedback()
+            if self._prefs_ready and not self._updating_controls and self._editing_id is None:
+                if self.store.config.last_countdown_sec != total:
+                    self.store.config.last_countdown_sec = total
+                    self.config_changed.emit()
         else:
             self.cd_note.setPlaceholderText("备注（请先设置大于 0 的时长）")
 
@@ -3664,8 +3903,10 @@ class AlarmMainWindow(QMainWindow):
     def _on_submit_countdown(self) -> None:
         total = self.cd_hour.value() * 3600 + self.cd_min.value() * 60 + self.cd_sec.value()
         if total <= 0:
-            self.cd_sec.setValue(1)
-            total = 1
+            self._show_form_feedback("时长不能为 0，请先设置时间！", duration_ms=3200)
+            self._trigger_stepper_shake()
+            return
+        self._clear_form_feedback()
         note = self.cd_note.text().strip()
         is_interval = self.cd_loop_chk.isChecked()
 
@@ -3689,8 +3930,9 @@ class AlarmMainWindow(QMainWindow):
         if rule == "custom" and not custom_days:
             custom_days = [self.store.now_fn().weekday()]
 
+        target_item: AlarmItem | None
         if self._editing_id is not None:
-            self.store.update_fixed(
+            target_item = self.store.update_fixed(
                 self._editing_id,
                 hour=hour,
                 minute=minute,
@@ -3700,7 +3942,7 @@ class AlarmMainWindow(QMainWindow):
             )
             self._cancel_edit()
         else:
-            self.store.add_fixed(
+            target_item = self.store.add_fixed(
                 hour=hour,
                 minute=minute,
                 note=note,
@@ -3709,6 +3951,9 @@ class AlarmMainWindow(QMainWindow):
                 enabled=True,
             )
             self.fx_note.clear()
+
+        if target_item is not None:
+            self._show_form_feedback(self._format_fixed_feedback(target_item), duration_ms=5200)
 
         self.refresh_list()
         self.refresh_dial()
@@ -3719,15 +3964,17 @@ class AlarmMainWindow(QMainWindow):
         if item is None:
             return
         self._editing_id = alarm_id
+        self.form_caption_lbl.setText("编辑提醒")
+        self._clear_form_feedback()
         if item.kind in ("countdown", "interval"):
-            self._switch_mode(0)
+            self._switch_mode(0, force=True)
             self._apply_preset(item.duration_sec)
             self.cd_note.setText(item.note)
             self.cd_loop_chk.setChecked(item.kind == "interval")
             self.cd_submit_btn.setText("保存修改")
             self.cd_cancel_btn.setVisible(True)
         else:
-            self._switch_mode(1)
+            self._switch_mode(1, force=True)
             self.fx_hour.setValue(item.hour)
             self.fx_min.setValue(item.minute)
             self.fx_note.setText(item.note)
@@ -3739,13 +3986,19 @@ class AlarmMainWindow(QMainWindow):
             self.custom_days_box.setVisible(item.repeat_rule == "custom")
             self.fx_submit_btn.setText("保存修改")
             self.fx_cancel_btn.setVisible(True)
+        self.refresh_list()
 
     def _cancel_edit(self) -> None:
+        was_editing = self._editing_id is not None
         self._editing_id = None
+        self.form_caption_lbl.setText("新建提醒")
         self.cd_submit_btn.setText("开始计时")
         self.cd_cancel_btn.setVisible(False)
         self.fx_submit_btn.setText("添加闹钟")
         self.fx_cancel_btn.setVisible(False)
+        self._update_mode_links(self.form_stack.currentIndex())
+        if was_editing:
+            self.refresh_list()
 
     def _on_row_ack(self, alarm_id: str) -> None:
         if self._on_ack_callback is not None:
@@ -4003,6 +4256,7 @@ class AlarmMainWindow(QMainWindow):
                 mono=mono,
                 callbacks=callbacks,
                 on_check_changed=self._on_check_changed,
+                editing=(item.id == self._editing_id),
                 parent=self.list_container,
             )
             self._row_widgets[item.id] = row
@@ -4068,10 +4322,17 @@ class AlarmMainWindow(QMainWindow):
         except Exception:
             pass
 
+    def moveEvent(self, event) -> None:  # noqa: N802
+        super().moveEvent(event)
+        if self._prefs_ready and self.isVisible() and self._sync_window_geometry_to_config():
+            self.config_changed.emit()
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         if hasattr(self, "ringtone_name_lbl"):
             self._update_ringtone_label()
+        if self._prefs_ready and self.isVisible() and self._sync_window_geometry_to_config():
+            self.config_changed.emit()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -4079,12 +4340,16 @@ class AlarmMainWindow(QMainWindow):
 
     def prepare_quit(self) -> None:
         self._allow_close = True
+        self._sync_window_geometry_to_config()
         self.dial_widget.stop_timers()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if not self._allow_close:
+            self._sync_window_geometry_to_config()
             self.hide()
+            self.hidden_to_tray.emit()
             event.ignore()
             return
+        self._sync_window_geometry_to_config()
         self.dial_widget.stop_timers()
         super().closeEvent(event)

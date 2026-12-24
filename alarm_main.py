@@ -142,13 +142,27 @@ class AlarmAppController:
         self.window.preview_requested.connect(self._on_preview_requested)
         self.window.ringtone_selected.connect(self._on_ringtone_selected)
         self.window.ringtone_reset_requested.connect(self._on_ringtone_reset)
+        self.window.hidden_to_tray.connect(self._on_hidden_to_tray)
 
         # System tray setup
+        self._last_tray_tooltip_ts = 0.0
+        self._last_tray_tooltip_text = ""
         self.tray = QSystemTrayIcon(self.app_icon, self.app)
         self.tray.setToolTip(DISPLAY_APP_NAME)
         self.tray_menu = QMenu()
         self.action_show = QAction("显示/隐藏主面板", self.tray_menu)
         self.action_show.triggered.connect(self.toggle_main_window)
+
+        self.quick_timer_menu = self.tray_menu.addMenu("⏱ 快速计时")
+        for label, secs in (("15 分钟", 900), ("30 分钟", 1800), ("1 小时", 3600), ("2 小时", 7200)):
+            qa = QAction(label, self.quick_timer_menu)
+            qa.triggered.connect(lambda _=False, s=secs: self._quick_start_countdown(s))
+            self.quick_timer_menu.addAction(qa)
+
+        self.action_ack_all = QAction("关闭所有提醒", self.tray_menu)
+        self.action_ack_all.setEnabled(self.store.has_waiting_ack())
+        self.action_ack_all.triggered.connect(self.acknowledge_all_alarms)
+
         self.action_mute = QAction("静音", self.tray_menu)
         self.action_mute.setCheckable(True)
         self.action_mute.setChecked(self.store.config.audio_muted)
@@ -161,6 +175,10 @@ class AlarmAppController:
         self.action_quit.triggered.connect(self.quit_app)
 
         self.tray_menu.addAction(self.action_show)
+        self.tray_menu.addAction(self.action_ack_all)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addMenu(self.quick_timer_menu)
+        self.tray_menu.addSeparator()
         self.tray_menu.addAction(self.action_mute)
         self.tray_menu.addAction(self.action_autostart)
         self.tray_menu.addSeparator()
@@ -168,12 +186,19 @@ class AlarmAppController:
         self.tray.setContextMenu(self.tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+        self._update_tray_status(force=True)
 
         # Single-instance IPC server (only after holding mutex)
         QLocalServer.removeServer(IPC_NAME)
         self.ipc_server = QLocalServer(self.app)
         self.ipc_server.newConnection.connect(self._on_ipc_connection)
         self.ipc_server.listen(IPC_NAME)
+
+        # Debounced save timer for high-frequency config updates (slider, window drag, steppers)
+        self._save_timer = QTimer(self.app)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(400)
+        self._save_timer.timeout.connect(self._flush_save)
 
         # Main tick timer (250ms for crisp countdowns, clock dial, and trigger detection)
         self.tick_timer = QTimer(self.app)
@@ -204,11 +229,76 @@ class AlarmAppController:
     def _on_tray_activated(self, reason) -> None:
         from PySide6.QtWidgets import QSystemTrayIcon
 
-        if reason in (
-            QSystemTrayIcon.ActivationReason.Trigger,
-            QSystemTrayIcon.ActivationReason.DoubleClick,
-        ):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
             self.toggle_main_window()
+        elif reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            # Windows fires Trigger before DoubleClick; DoubleClick only ensures visible to avoid flicker.
+            self.show_main_window()
+
+    def _on_hidden_to_tray(self) -> None:
+        from PySide6.QtWidgets import QSystemTrayIcon
+
+        from alarm_ui import DISPLAY_APP_NAME
+
+        if not self.store.config.tray_hide_hint_shown:
+            self.store.config.tray_hide_hint_shown = True
+            self.tray.showMessage(
+                DISPLAY_APP_NAME,
+                "我躲在托盘里啦，点击托盘图标可重新打开。",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000,
+            )
+            self._flush_save()
+
+    def _quick_start_countdown(self, seconds: int) -> None:
+        self.store.add_countdown(seconds, note="", is_interval=False, start_now=True)
+        self.window.refresh_list()
+        self.window.refresh_dial()
+        self._update_tray_status(force=True)
+        self._flush_save()
+
+    def acknowledge_all_alarms(self) -> None:
+        waiting = list(self.store.waiting_ack_alarms())
+        if not waiting:
+            return
+        for item in waiting:
+            self.store.acknowledge(item.id)
+            self._dismiss_toast(item.id)
+        if not self.store.has_waiting_ack():
+            self.audio.stop()
+        self._layout_toasts()
+        self.window.refresh_list()
+        self.window.refresh_dial()
+        self._update_tray_status(force=True)
+        self._flush_save()
+
+    def _update_tray_status(self, force: bool = False) -> None:
+        from alarm_core import format_dial_countdown
+        from alarm_ui import DISPLAY_APP_NAME
+
+        waiting_count = len(self.store.waiting_ack_alarms())
+        self.action_ack_all.setEnabled(waiting_count > 0)
+
+        mono = self.store.mono_fn()
+        if not force and (mono - self._last_tray_tooltip_ts) < 1.0:
+            return
+        self._last_tray_tooltip_ts = mono
+
+        if waiting_count > 0:
+            tip = f"🔔 {waiting_count} 个提醒待确认"
+        else:
+            parts: list[str] = []
+            nxt = self.store.next_alarm_hhmm()
+            if nxt != "--:--":
+                parts.append(f"下个闹铃 {nxt}")
+            rem = self.store.nearest_countdown_remaining()
+            if rem is not None:
+                parts.append(f"计时 {format_dial_countdown(rem)}")
+            tip = " · ".join(parts) if parts else DISPLAY_APP_NAME
+
+        if tip != self._last_tray_tooltip_text:
+            self._last_tray_tooltip_text = tip
+            self.tray.setToolTip(tip)
 
     def show_main_window(self) -> None:
         from PySide6.QtCore import Qt
@@ -252,7 +342,7 @@ class AlarmAppController:
             self.audio.stop()
         self.action_mute.setChecked(muted)
         self.window.sync_audio_controls()
-        self.store.save()
+        self._flush_save()
 
     def set_autostart(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -261,12 +351,43 @@ class AlarmAppController:
         self.action_autostart.setChecked(actual)
         self.window.sync_autostart_checkbox(actual)
 
-    def _on_config_changed(self) -> None:
-        self.audio.apply_volume(self.store.config.audio_volume, self.store.config.audio_muted)
+    def _schedule_save(self) -> None:
+        self._save_timer.start()
+
+    def _flush_save(self) -> None:
+        if self._save_timer.isActive():
+            self._save_timer.stop()
         self.store.save()
 
+    def _on_config_changed(self) -> None:
+        self.audio.apply_volume(self.store.config.audio_volume, self.store.config.audio_muted)
+        self._schedule_save()
+
     def _on_state_changed(self) -> None:
-        self.store.save()
+        self._sync_toasts_with_store()
+        self._update_tray_status(force=True)
+        self._flush_save()
+
+    def _dismiss_toast(self, alarm_id: str) -> None:
+        toast = self._toasts.pop(alarm_id, None)
+        if toast is None:
+            return
+        try:
+            toast.closed_signal.disconnect(self._on_toast_closed)
+        except Exception:
+            pass
+        toast.close()
+
+    def _sync_toasts_with_store(self) -> None:
+        """Close orphan toasts (alarm deleted / edited / no longer waiting_ack) and stop a stale ring."""
+        waiting_ids = {a.id for a in self.store.waiting_ack_alarms()}
+        stale_ids = [aid for aid in self._toasts if aid not in waiting_ids]
+        for aid in stale_ids:
+            self._dismiss_toast(aid)
+        if not waiting_ids and self.audio.is_alarm_ringing:
+            self.audio.stop()
+        if stale_ids:
+            self._layout_toasts()
 
     def _on_preview_requested(self, start: bool) -> None:
         if start:
@@ -281,7 +402,7 @@ class AlarmAppController:
         self.store.config.custom_alarm_path = str(file_path).strip()
         self.window.clear_audio_notice()
         self.window.sync_audio_controls()
-        self.store.save()
+        self._flush_save()
         self.audio.play(self.store.config, preview=True)
 
     def _on_ringtone_reset(self) -> None:
@@ -290,7 +411,7 @@ class AlarmAppController:
         self.store.config.custom_alarm_path = ""
         self.window.clear_audio_notice()
         self.window.sync_audio_controls()
-        self.store.save()
+        self._flush_save()
 
     def _on_audio_playback_changed(self, playing: bool) -> None:
         self.window.set_preview_playing(playing)
@@ -305,9 +426,11 @@ class AlarmAppController:
                 self._spawn_toast(item)
             if not self.store.config.audio_muted:
                 self.audio.play(self.store.config, preview=False)
-            self.store.save()
+            self._update_tray_status(force=True)
+            self._flush_save()
         else:
             self.window.refresh_live_rows()
+            self._update_tray_status(force=False)
         self.window.refresh_dial()
 
     def _spawn_toast(self, item) -> None:
@@ -354,17 +477,12 @@ class AlarmAppController:
         self.store.acknowledge(alarm_id)
         if not self.store.has_waiting_ack():
             self.audio.stop()
-        toast = self._toasts.pop(alarm_id, None)
-        if toast is not None:
-            try:
-                toast.closed_signal.disconnect(self._on_toast_closed)
-            except Exception:
-                pass
-            toast.close()
+        self._dismiss_toast(alarm_id)
         self._layout_toasts()
         self.window.refresh_list()
         self.window.refresh_dial()
-        self.store.save()
+        self._update_tray_status(force=True)
+        self._flush_save()
 
     def quit_app(self) -> None:
         if self._shutting_down:
@@ -372,6 +490,8 @@ class AlarmAppController:
         self._shutting_down = True
         try:
             self.tick_timer.stop()
+            if self._save_timer.isActive():
+                self._save_timer.stop()
             self.audio.stop()
             self.ipc_server.close()
             for toast in list(self._toasts.values()):

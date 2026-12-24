@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 APP_NAME = "黑白漫画风闹钟"
-APP_VERSION = "v1.3.0"
+APP_VERSION = "v1.3.1"
 DATA_FILENAME = "alarms.json"
 CRASH_LOG_FILENAME = "crash_report.log"
 DEFAULT_AUDIO_FILE = "assets/default_alarm.wav"
@@ -209,6 +209,14 @@ class AppConfig:
     audio_muted: bool = False
     alarm_sound_mode: str = "auto"
     custom_alarm_path: str = ""
+    window_x: int | None = None
+    window_y: int | None = None
+    window_w: int = 920
+    window_h: int = 600
+    last_mode: int = 0
+    last_countdown_sec: int = 3600
+    last_interval_checked: bool = False
+    tray_hide_hint_shown: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         mode = self.alarm_sound_mode if self.alarm_sound_mode in ALARM_SOUND_MODES else "auto"
@@ -221,6 +229,14 @@ class AppConfig:
             "audio_muted": bool(self.audio_muted),
             "alarm_sound_mode": mode,
             "custom_alarm_path": str(self.custom_alarm_path or "").strip(),
+            "window_x": int(self.window_x) if self.window_x is not None else None,
+            "window_y": int(self.window_y) if self.window_y is not None else None,
+            "window_w": int(max(860, self.window_w)),
+            "window_h": int(max(560, self.window_h)),
+            "last_mode": 1 if int(self.last_mode) == 1 else 0,
+            "last_countdown_sec": int(max(1, self.last_countdown_sec)),
+            "last_interval_checked": bool(self.last_interval_checked),
+            "tray_hide_hint_shown": bool(self.tray_hide_hint_shown),
         }
 
     @classmethod
@@ -270,6 +286,31 @@ class AppConfig:
         sound_mode = mode_raw if isinstance(mode_raw, str) and mode_raw in ALARM_SOUND_MODES else "auto"
         custom_path = custom_raw.strip() if isinstance(custom_raw, str) else ""
 
+        def _parse_int(val: Any, default: int) -> int:
+            try:
+                f = float(val)
+                return int(round(f)) if math.isfinite(f) else default
+            except (TypeError, ValueError, OverflowError):
+                return default
+
+        def _parse_opt_int(val: Any) -> int | None:
+            if val is None:
+                return None
+            try:
+                f = float(val)
+                return int(round(f)) if math.isfinite(f) else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+        win_x = _parse_opt_int(data.get("window_x"))
+        win_y = _parse_opt_int(data.get("window_y"))
+        win_w = max(860, _parse_int(data.get("window_w", 920), 920))
+        win_h = max(560, _parse_int(data.get("window_h", 600), 600))
+        last_mode = 1 if _parse_int(data.get("last_mode", 0), 0) == 1 else 0
+        last_cd_sec = max(1, _parse_int(data.get("last_countdown_sec", 3600), 3600))
+        last_interval = _parse_bool(data.get("last_interval_checked", False), False)
+        tray_hint_shown = _parse_bool(data.get("tray_hide_hint_shown", False), False)
+
         return cls(
             audio_file=audio_file,
             audio_start_sec=start_sec,
@@ -279,6 +320,14 @@ class AppConfig:
             audio_muted=_parse_bool(muted_raw, False),
             alarm_sound_mode=sound_mode,
             custom_alarm_path=custom_path,
+            window_x=win_x,
+            window_y=win_y,
+            window_w=win_w,
+            window_h=win_h,
+            last_mode=last_mode,
+            last_countdown_sec=last_cd_sec,
+            last_interval_checked=last_interval,
+            tray_hide_hint_shown=tray_hint_shown,
         )
 
     def resolve_audio_path(self, base_dir: Path) -> Path:
